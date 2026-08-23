@@ -29,10 +29,9 @@ frontend/dist
 .chroma
 .claude
 
-# Deploy descriptors for other platforms. Markdown is deliberately NOT excluded:
-# guidelines.md is loaded at runtime by agent.py and backend/README.md is
-# referenced by pyproject.toml, so a broad *.md rule breaks the build.
-render.yaml
-vercel.json
+# Deploy descriptors. Markdown is deliberately NOT excluded: guidelines.md is
+# loaded at runtime by agent.py and backend/README.md is referenced by
+# pyproject.toml, so a broad *.md rule breaks the build.
+deploy
 Dockerfile
 .dockerignore

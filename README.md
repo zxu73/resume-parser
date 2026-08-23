@@ -160,4 +160,23 @@ resume-parser/
 
 ## Deployment
 
-Deployed on [Render](https://render.com) via `render.yaml`. The backend serves the compiled React frontend as static files from `/frontend/dist`.
+Deployed on [Azure App Service](https://azure.microsoft.com/products/app-service) via `deploy/azure-deploy-code.sh`. The backend serves the compiled React frontend as static files from `/frontend/dist`.
+
+```bash
+az login
+./deploy/azure-deploy-code.sh
+```
+
+The script creates the resource group, App Service plan and web app if they are
+missing, builds the frontend, uploads the source, and configures the app — so the
+same command does the first deploy and every update after it. It reads
+`OPENAI_API_KEY` from `backend/.env` (or the environment) and sets it as an
+application setting; the key is never committed or baked into an artifact.
+
+Uploaded resumes are written to `RESUME_STORE_DIR` (`/home/data/...` on App
+Service) rather than a temporary directory: `/upload-resume` and
+`/download-modified-docx` are separate requests, so the file has to survive a
+restart and be visible to every instance. Files older than
+`RESUME_STORE_TTL_HOURS` (default 24) are purged at startup.
+
+A `Dockerfile` is also included for container hosts.
