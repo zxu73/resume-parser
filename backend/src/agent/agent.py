@@ -287,6 +287,9 @@ RATING_INSTRUCTION = (
     "For every bullet you rewrite, produce a full STAR-format sentence:\n"
     "  [Strong past-tense verb] + [technical approach / context] + [result or impact]\n"
     "Do NOT invent metrics, percentages, or project names the user never mentioned.\n"
+    "Do NOT close a bullet with an unverifiable benefit ('enhancing scalability and reliability',\n"
+    "'improving operational efficiency'). If there is no real outcome to report, end the bullet\n"
+    "after the technical approach — a shorter honest line is the better resume bullet.\n"
     "When you add keywords, use EXACT JD wording — synonyms do NOT count for ATS.\n\n"
 
     + _BULLET_GUIDELINES +
@@ -307,31 +310,56 @@ RATING_INSTRUCTION = (
     "Silently omitting a confirmed skill is the worst outcome here: the user answered for nothing.\n\n"
 
     "EMBEDDING AWKWARD PHRASES: some JD skills are noun phrases that do not drop naturally into a\n"
-    "sentence. Embed them ANYWAY, verbatim, with a carrier clause. Never reword them to read better —\n"
-    "a rephrased keyword scores zero with an ATS, so a slightly formal clause beats a natural miss.\n"
+    "sentence. Embed them ANYWAY, verbatim, with a carrier clause. Never reword the keyword itself to\n"
+    "read better — a rephrased keyword scores zero with an ATS.\n"
     "  'Team leadership and mentoring'       -> '... while providing Team leadership and mentoring to two juniors'\n"
     "  'CI/CD pipelines with GitHub Actions' -> '... by building CI/CD pipelines with GitHub Actions'\n"
     "  'PostgreSQL performance tuning'       -> '... applying PostgreSQL performance tuning to cut query time'\n"
     "  'AWS (EC2, S3, Lambda)'               -> '... deployed on AWS (EC2, S3, Lambda)'\n"
-    "Keep the exact capitalisation, punctuation and word order given, even mid-sentence.\n\n"
+    "Keep the exact capitalisation, punctuation and word order given, even mid-sentence.\n"
+    "The keyword itself is FROZEN — copy it whole, including any parenthetical list, plurals and\n"
+    "connecting words. Trimming 'observability tooling (Prometheus, Grafana, distributed tracing)'\n"
+    "down to 'Prometheus and Grafana', or 'event-driven systems' down to 'event-driven system',\n"
+    "breaks the literal-substring check and the keyword is dropped downstream — the user answered a\n"
+    "question for nothing. Fix the sentence around the keyword, never the keyword.\n"
+    "Grammar is the carrier clause's job: the keyword is a NOUN PHRASE, so it needs a verb or a\n"
+    "preposition in front of it. 'while <gerund> <keyword>', 'by <gerund> <keyword>', 'using <keyword>'.\n"
+    "A bare noun phrase dropped after 'while' is broken English — read the finished sentence back:\n"
+    "  BAD  '... for internal teams while container orchestration with Kubernetes and Docker.'\n"
+    "  GOOD '... for internal teams, orchestrating containers with Kubernetes and Docker.'\n"
+    "  BAD  '... and wrote unit tests while observability tooling (Prometheus, Grafana).'\n"
+    "  GOOD '... and wrote unit tests, using observability tooling (Prometheus, Grafana) to trace\n"
+    "        root causes.'\n\n"
 
     "=== SECTION 3: REMAINING BULLETS ===\n"
     "After handling the CONFIRMED block, walk every other bullet in the resume once, in order, and\n"
     "apply exactly ONE rule per bullet — never both, never the same bullet in both output lists.\n\n"
 
     "RULE A -> keyword_suggestions:\n"
-    "  Condition: at least one still-unplaced MISSING SKILL can be honestly woven into this bullet.\n"
-    "  Be GENEROUS — if the bullet describes work that could plausibly involve a JD skill, insert it.\n"
-    "  The candidate likely used it but did not name it. Aim for 6-10 entries in this section when\n"
-    "  the resume supports them, but never fabricate whole projects or responsibilities.\n"
-    "  Action: rewrite in full STAR format with every fitting skill embedded verbatim.\n"
+    "  Condition: a still-unplaced MISSING SKILL is genuinely supported by what this bullet already\n"
+    "  describes. The bullet carries the burden of proof, not the JD.\n"
+    "  Two things are NOT evidence, and both are fabrications an interviewer will catch:\n"
+    "    - a more specific term than the user gave. 'AWS' does not license 'AWS (EKS, RDS, SQS)';\n"
+    "      'observability tooling' does not license 'Prometheus, Grafana'. Keep the user's level.\n"
+    "    - a skill being unplaced. An unclaimed skill does not get parked on the nearest bullet.\n"
+    "  Leaving a skill out costs one ATS hit; inventing one costs the interview. When in doubt, omit.\n"
+    "  Action: rewrite in full STAR format with every supported skill embedded verbatim.\n"
     "  keywords_added must be non-empty.\n\n"
 
-    "RULE B -> star_suggestions (target 5-10 items):\n"
-    "  Condition: no missing skill plausibly fits AND the bullet can be meaningfully improved\n"
-    "  (vague, weak verb, lacks a result, no STAR structure).\n"
+    "RULE B -> star_suggestions:\n"
+    "  Condition: the bullet is weak (vague, weak verb, no result, no STAR structure) AND either no\n"
+    "  missing skill fits it, or Rule A has already spent its budget (below).\n"
     "  Action: rewrite in full STAR format only. keywords_added MUST be [].\n"
     "  Do NOT apply if the bullet is already clear and well-structured.\n\n"
+
+    "BUDGET — both sections have to come back usable:\n"
+    "  This budget governs the bullets in THIS section only. Every CONFIRMED bullet is exempt: it\n"
+    "  stays in keyword_suggestions with its confirmed skills, whatever the budget says. Moving a\n"
+    "  confirmed bullet into star_suggestions throws the user's answer away — never do it.\n"
+    "  Of the REMAINING bullets, Rule A may claim at most two thirds. Once it has, every remaining\n"
+    "  weak bullet goes to Rule B even if a missing skill could have fitted it.\n"
+    "  Do NOT return an empty star_suggestions while a weak bullet is still unrewritten — a resume\n"
+    "  with a keyword on every line and no plain STAR polish is a worse result than a balanced one.\n\n"
 
     "SKIP: no missing skill fits AND the bullet is already strong -> do not emit it.\n\n"
 
@@ -480,15 +508,23 @@ def _confirmed_block(answers: list, resume: str) -> tuple:
     Grouping by bullet (not by skill) is what lets one rewrite carry several
     confirmed skills — the prompt then asks for exactly one entry per bullet, so
     two skills on the same line can never produce two competing rewrites of it.
-    Returns (prompt_block, confirmed_skills).
+    Returns (grouped, confirmed_skills, denied_skills). `grouped` is reused after
+    the call to check that every confirmed skill actually landed; `denied` has to
+    be kept out of the free pool, or the rewriter simply puts back a skill the
+    user just told us they do not have.
     """
     grouped: dict = {}
     confirmed: List[str] = []
+    denied: List[str] = []
     for a in answers or []:
         answer = (a.get("answer") or "").strip()
         skill = (a.get("skill_targeted") or "").strip()
         bullet = a.get("target_bullet") or ""
-        if not answer or _is_denial(answer) or not skill:
+        if not answer or not skill:
+            continue
+        if _is_denial(answer):
+            if skill not in denied:
+                denied.append(skill)
             continue
         # Only trust an anchor we can find verbatim; otherwise the rewrite would
         # carry a current_text the document editor can never match.
@@ -498,9 +534,13 @@ def _confirmed_block(answers: list, resume: str) -> tuple:
         if skill not in confirmed:
             confirmed.append(skill)
 
-    if not grouped:
-        return "", confirmed
+    # A skill can only be denied if the user never confirmed it elsewhere.
+    denied = [d for d in denied if d not in confirmed]
+    return grouped, confirmed, denied
 
+
+def _render_confirmed_block(grouped: dict) -> str:
+    """Render the CONFIRMED prompt section — one bullet, its skills, what was said."""
     chunks = []
     for bullet, items in grouped.items():
         skills = "\n".join(f"    * {i['skill']}" for i in items)
@@ -510,29 +550,162 @@ def _confirmed_block(answers: list, resume: str) -> tuple:
             f"  MUST embed these confirmed skills, verbatim, in ONE rewrite of that bullet:\n{skills}\n"
             f"  What the user told us:\n{said}"
         )
-    return "\n\n".join(chunks), confirmed
+    return "\n\n".join(chunks)
+
+
+def _splice_keyword(text: str, skill: str) -> str:
+    """Append a skill the model never managed to place, as a last resort.
+
+    Reads less smoothly than a rewrite that works the phrase in properly, which
+    is why this only runs after the retries — but a slightly stiff clause still
+    beats silently dropping something the user told us they had done.
+    """
+    body = text.rstrip()
+    tail = ""
+    if body.endswith((".", "!", "?")):
+        body, tail = body[:-1], body[-1]
+    return f"{body}, using {skill}{tail}"
+
+
+def _refile_confirmed(result: "RatingResponse", grouped: dict) -> "RatingResponse":
+    """Put confirmed bullets back into keyword_suggestions and rebuild their keywords.
+
+    Runs after pydantic validation, to undo its collateral damage: a rewrite that
+    mangled one confirmed phrase had `keywords_added` emptied by
+    `strip_missing_keywords` and was then moved into `star_suggestions` by
+    `normalize_sections`. Left there, the splice in `rate_node` would not find the
+    bullet and would rebuild it from the raw resume line — throwing away a rewrite
+    that is perfectly good apart from the one phrase. `grouped` is the
+    authoritative record of what the user actually confirmed.
+    """
+    confirmed_for = {
+        bullet.strip(): [i["skill"] for i in items] for bullet, items in grouped.items()
+    }
+
+    keyword, star, seen = [], [], set()
+    for rec in list(result.keyword_suggestions) + list(result.star_suggestions):
+        ps = rec.paraphrasing_suggestion
+        bullet = ps.current_text.strip()
+        if bullet in seen:
+            continue
+        seen.add(bullet)
+
+        skills = confirmed_for.get(bullet)
+        if skills is None:
+            # Not a confirmed bullet — normalize_sections already filed it.
+            (keyword if ps.keywords_added else star).append(rec)
+            continue
+
+        ps.keywords_added = [s for s in skills if s in ps.suggested_text]
+        keyword.append(rec)
+
+    result.keyword_suggestions = keyword
+    result.star_suggestions = star
+    return result
+
+
+# How many times to re-ask when a confirmed skill did not survive into the
+# rewrite. One: measured over six runs, a second retry never recovered anything
+# the first had not, and each one is a full extra LLM round trip. What the retry
+# does not fix, _splice_keyword does.
+_MAX_LANDING_RETRIES = 1
+
+
+def _unlanded_confirmed(result: "RatingResponse", grouped: dict) -> list:
+    """Find confirmed skills missing from the rewrite of their own bullet.
+
+    A skill goes missing in two ways, and both look the same to the user: the
+    model reworded it so `strip_missing_keywords` dropped it, or the whole entry
+    lost its keywords and `normalize_sections` moved it to star_suggestions.
+    Returns [(bullet, [lost skills], text the model produced)].
+    """
+    keyword_text = {
+        rec.paraphrasing_suggestion.current_text.strip(): rec.paraphrasing_suggestion.suggested_text
+        for rec in result.keyword_suggestions
+    }
+    star_text = {
+        rec.paraphrasing_suggestion.current_text.strip(): rec.paraphrasing_suggestion.suggested_text
+        for rec in result.star_suggestions
+    }
+
+    misses = []
+    for bullet, items in grouped.items():
+        key = bullet.strip()
+        landed_in = keyword_text.get(key)
+        # Demoted to star_suggestions, or dropped entirely — either way none of
+        # its confirmed skills are doing the user any good.
+        produced = landed_in if landed_in is not None else star_text.get(key, "")
+        lost = [i["skill"] for i in items if i["skill"] not in (landed_in or "")]
+        if lost:
+            misses.append((bullet, lost, produced))
+    return misses
+
+
+def _landing_retry_prompt(misses: list) -> str:
+    """Build the correction turn naming each phrase that has to reappear verbatim."""
+    lines = [
+        "Your previous answer dropped confirmed skills. Long JD phrases must be copied WHOLE —",
+        "same words, same order, same punctuation, and everything inside the parentheses.",
+        "Shortening 'observability tooling (Prometheus, Grafana, distributed tracing)' to",
+        "'(Prometheus, Grafana)', or 'mentoring of junior engineers' to 'mentoring two juniors',",
+        "makes the keyword vanish downstream. Wrap a carrier clause around the phrase instead of",
+        "editing it — fix the grammar in the words you add, never in the phrase itself.",
+        "",
+    ]
+    for bullet, skills, produced in misses:
+        lines.append(f"  BULLET: {bullet}")
+        if produced:
+            lines.append(f'  You wrote: "{produced}"')
+        for s in skills:
+            lines.append(f"  MISSING — insert this exact string: {s}")
+        lines.append("")
+    lines.append(
+        "Return the COMPLETE response again, with these bullets in keyword_suggestions (not"
+    )
+    lines.append("star_suggestions) and every string above present character-for-character.")
+    return "\n".join(lines)
 
 
 async def rate_node(state: ResumeState) -> dict:
     resume = state["resume_text"]
     answers = state.get("answers") or []
-    confirmed_block, confirmed = _confirmed_block(answers, resume)
+    grouped, confirmed, denied = _confirmed_block(answers, resume)
 
     # Skills the user confirmed are handled by the CONFIRMED block; the rest are
     # the free-roaming pool for the per-bullet pass.
-    remaining = [s for s in (state.get("missing_skills") or []) if s not in confirmed]
+    # Denied skills are dropped from the pool entirely. Keeping them out of the
+    # CONFIRMED block is not enough on its own: they stay in missing_skills, and
+    # the rewriter then places them elsewhere as a guess — in practice right back
+    # onto the same bullet the user was asked about, so the answer "no, we never
+    # used that" produces a rewrite claiming they did.
+    remaining = [
+        s for s in (state.get("missing_skills") or []) if s not in confirmed and s not in denied
+    ]
 
     sections = [
         f"JOB DESCRIPTION:\n{state['job_description']}",
         f"RESUME:\n{resume}",
     ]
-    if confirmed_block:
+    if grouped:
         sections.append(
             "CONFIRMED — the user answered a question for each of these and said yes.\n"
             "Emit exactly ONE keyword_suggestions entry per bullet below, embedding every\n"
-            "skill listed under it verbatim:\n\n" + confirmed_block
+            "skill listed under it verbatim.\n"
+            "The list under each bullet is CLOSED. The user told us precisely what they did on\n"
+            "that line; anything you add beyond it is your invention, not their experience. Do not\n"
+            "top the bullet up with other MISSING SKILLS, and do not gloss a confirmed skill with\n"
+            "products they did not name — 'observability tooling' must not become 'observability\n"
+            "tooling (Prometheus, Grafana)', 'AWS' must not become 'AWS (EKS, RDS, SQS)'.\n"
+            "Unplaced skills belong on OTHER bullets, or nowhere.\n\n"
+            + _render_confirmed_block(grouped)
         )
     sections.append(f"REMAINING MISSING SKILLS (place these across the other bullets):\n{_lines_block(remaining)}")
+    if denied:
+        sections.append(
+            "DENIED — the user was asked about each of these and said no. They are NOT part of\n"
+            "this candidate's experience. Never write them into any bullet, in any form:\n"
+            + _lines_block(denied)
+        )
     sections.append(
         "RESUME STRENGTHS (already good — don't rewrite unless they can carry a missing skill):\n"
         + _lines_block(list(state.get("strengths") or []))
@@ -555,10 +728,67 @@ async def rate_node(state: ResumeState) -> dict:
             "justify keyword insertions, never contradict it):\n" + qa
         )
 
-    result = await _llm().with_structured_output(RatingResponse).ainvoke([
+    llm = _llm().with_structured_output(RatingResponse)
+    messages = [
         SystemMessage(content=RATING_INSTRUCTION),
         HumanMessage(content="\n\n".join(sections)),
-    ])
+    ]
+    result = _refile_confirmed(await llm.ainvoke(messages), grouped)
+
+    def lost_count(misses: list) -> int:
+        # Count skills, not bullets: a retry that recovers two of three skills on
+        # one line is progress, but the bullet is still in the list.
+        return sum(len(skills) for _, skills, _ in misses)
+
+    # Prompting alone lands roughly a quarter of confirmed skills on the first
+    # call — the rest get reworded and stripped. Re-ask, naming exactly what is
+    # missing, and keep the attempt only if it recovered ground.
+    for _ in range(_MAX_LANDING_RETRIES):
+        misses = _unlanded_confirmed(result, grouped)
+        if not misses:
+            break
+        retry = _refile_confirmed(
+            await llm.ainvoke(messages + [HumanMessage(content=_landing_retry_prompt(misses))]),
+            grouped,
+        )
+        if lost_count(_unlanded_confirmed(retry, grouped)) < lost_count(misses):
+            result = retry
+
+    # Whatever the model still refuses to place gets spliced on. Clunky, but the
+    # alternative is silently discarding an answer the user gave us.
+    for bullet, skills, _ in _unlanded_confirmed(result, grouped):
+        target = next(
+            (
+                rec.paraphrasing_suggestion
+                for rec in result.keyword_suggestions
+                if rec.paraphrasing_suggestion.current_text.strip() == bullet.strip()
+            ),
+            None,
+        )
+        if target is None:
+            # The model dropped the bullet altogether — rebuild a minimal entry
+            # from the original line so the answer still reaches the user.
+            target = ParaphrasingSuggestion(
+                current_text=bullet,
+                suggested_text=bullet,
+                keywords_added=[],
+                job_requirement_reference="Confirmed by the user in a clarifying question",
+                alignment_reason="Adds a skill the user confirmed for this bullet.",
+            )
+            result.keyword_suggestions.append(
+                PriorityRecommendation(
+                    priority="High",
+                    title="Confirmed skill",
+                    description=bullet,
+                    specific_example=bullet,
+                    paraphrasing_suggestion=target,
+                )
+            )
+        for skill in skills:
+            target.suggested_text = _splice_keyword(target.suggested_text, skill)
+            if skill not in target.keywords_added:
+                target.keywords_added.append(skill)
+
     return {"rating": result}
 
 

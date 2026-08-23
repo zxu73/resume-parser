@@ -1,0 +1,38 @@
+# Secrets — the Dockerfile does `ADD backend/ /deps/backend`, which would
+# otherwise bake backend/.env (a real OPENAI_API_KEY) into every layer of the
+# published image. Supply configuration through App Service settings instead.
+**/.env
+**/.env.*
+!**/.env.template
+!**/ENV.template
+
+# Virtualenvs and caches: huge, and they carry absolute host paths that are
+# wrong inside the container.
+**/.venv
+**/venv
+**/__pycache__
+**/*.py[cod]
+**/.mypy_cache
+**/.pytest_cache
+**/.ruff_cache
+**/*.egg-info
+
+# Node: the frontend stage runs its own `npm install`, so a host-built
+# node_modules would only be stale weight.
+**/node_modules
+frontend/dist
+
+# VCS and local noise
+.git
+.gitignore
+**/.DS_Store
+.chroma
+.claude
+
+# Deploy descriptors for other platforms. Markdown is deliberately NOT excluded:
+# guidelines.md is loaded at runtime by agent.py and backend/README.md is
+# referenced by pyproject.toml, so a broad *.md rule breaks the build.
+render.yaml
+vercel.json
+Dockerfile
+.dockerignore

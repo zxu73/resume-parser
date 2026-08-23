@@ -43,6 +43,9 @@ RUN cd /deps/backend && \
 
 WORKDIR /deps/backend
 
+# Azure App Service injects PORT and routes to it; keep 8000 for local runs.
+ENV PORT=8000
 EXPOSE 8000
 
-CMD ["uvicorn", "src.agent.app:app", "--host", "0.0.0.0", "--port", "8000"]
+# Shell form so ${PORT} is expanded at start-up rather than passed literally.
+CMD uvicorn src.agent.app:app --host 0.0.0.0 --port ${PORT}

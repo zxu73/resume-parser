@@ -3,6 +3,7 @@ import os
 import pathlib
 import asyncio
 import tempfile
+import time
 from fastapi import FastAPI, Response, Request, File, UploadFile, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.middleware.cors import CORSMiddleware
@@ -17,9 +18,42 @@ import uuid
 _GRAPH_TIMEOUT = 120.0
 _CHAT_TIMEOUT = 30.0
 
-# Store uploaded files on disk so they survive hot-reloads and server restarts
-_STORE_DIR = pathlib.Path(tempfile.gettempdir()) / "resume_parser_files"
+# Store uploaded files on disk so they survive hot-reloads and server restarts.
+#
+# The upload -> download flow spans two HTTP requests: /upload-resume writes the
+# .docx and hands back a doc_id, /download-modified-docx reads it again. A
+# container's own filesystem is the wrong home for that in the cloud — it is wiped
+# on every restart, and with more than one instance the second request can land on
+# a replica that never saw the file, which surfaces as "Document not found".
+# RESUME_STORE_DIR points at storage that outlives the container and is shared by
+# every instance (on Azure App Service, a path under /home).
+_STORE_DIR = pathlib.Path(
+    os.getenv("RESUME_STORE_DIR") or (pathlib.Path(tempfile.gettempdir()) / "resume_parser_files")
+)
 _STORE_DIR.mkdir(parents=True, exist_ok=True)
+
+# Uploads are never deleted during a request, so without this they accumulate for
+# the lifetime of the deployment. Anything older than this is disposable: the user
+# finished (or abandoned) their session long ago.
+_STORE_TTL_HOURS = float(os.getenv("RESUME_STORE_TTL_HOURS", "24"))
+
+
+def _purge_stale_uploads() -> int:
+    """Delete stored uploads older than the TTL. Returns how many were removed."""
+    if _STORE_TTL_HOURS <= 0:
+        return 0
+    cutoff = time.time() - _STORE_TTL_HOURS * 3600
+    removed = 0
+    for path in _STORE_DIR.glob("*"):
+        try:
+            if path.is_file() and path.stat().st_mtime < cutoff:
+                path.unlink()
+                removed += 1
+        except OSError:
+            # A file vanishing under us, or a permission quirk on a mounted share,
+            # is not worth failing startup over.
+            continue
+    return removed
 
 
 def _pdf_path(file_id: str) -> pathlib.Path:
@@ -166,6 +200,10 @@ def _parse_greenhouse_url(url: str) -> tuple[str, str] | None:
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    print(f"[OK] Upload store: {_STORE_DIR} (TTL {_STORE_TTL_HOURS}h)")
+    purged = _purge_stale_uploads()
+    if purged:
+        print(f"[OK] Purged {purged} stale upload(s)")
     yield
 
 
@@ -181,6 +219,9 @@ app.add_middleware(
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
+    # Without this the browser hides these from fetch(), so the download page
+    # cannot tell the user that some approved edits did not land.
+    expose_headers=["X-Replacements-Applied", "X-Replacements-Failed"],
 )
 
 # Mount static files (built React frontend) - will be added at the end after all routes
@@ -195,34 +236,55 @@ async def upload_resume(file: UploadFile = File(...)):
     Returns analysis results and a unique analysis ID.
     """
     try:
-        # Validate file type
-        allowed_types = ["application/pdf", "application/msword", 
-                        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                        "text/plain"]
-        
-        if file.content_type not in allowed_types:
+        # Trust the filename extension over the browser-supplied content type:
+        # plenty of clients send .docx as application/octet-stream, and the type
+        # here decides whether a doc_id is issued at all — getting it wrong
+        # silently breaks the whole download flow further down.
+        allowed_extensions = {"pdf", "doc", "docx", "txt"}
+        allowed_types = {
+            "application/pdf",
+            "application/msword",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "text/plain",
+        }
+
+        filename = file.filename or ""
+        file_extension = filename.rsplit(".", 1)[-1].lower() if "." in filename else ""
+
+        if file_extension not in allowed_extensions and file.content_type not in allowed_types:
             raise HTTPException(
-                status_code=400, 
-                detail=f"Unsupported file type: {file.content_type}. Supported types: PDF, DOC, DOCX, TXT"
+                status_code=400,
+                detail=(
+                    f"Unsupported file type: {filename or file.content_type}. "
+                    "Supported types: PDF, DOC, DOCX, TXT"
+                ),
             )
-        
+
         # Read file content
         content = await file.read()
-        
-        # Determine file extension
-        file_extension = file.filename.split('.')[-1].lower() if '.' in file.filename else 'pdf'
-        
+
+        is_pdf = file_extension == "pdf" or (
+            not file_extension and file.content_type == "application/pdf"
+        )
+        is_docx = file_extension == "docx" or (
+            not file_extension
+            and file.content_type
+            == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        )
+
+        # No usable extension — fall back to whatever the content type implies.
+        if not file_extension:
+            file_extension = "docx" if is_docx else "pdf"
+
         # Analyze the resume
         analysis_result = analyze_resume_file(content, file_extension)
-        
+
         if not analysis_result.get("success"):
             raise HTTPException(status_code=500, detail=analysis_result.get("error", "Resume analysis failed"))
 
         analysis_id = str(uuid.uuid4())
 
         # Persist file to disk so it survives hot-reloads
-        is_pdf = file.content_type == "application/pdf"
-        is_docx = file.content_type == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
         if is_pdf:
             _store_pdf(analysis_id, content)
         elif is_docx:
@@ -295,6 +357,12 @@ async def evaluate_resume_directly(request: ResumeEvaluationRequest):
     except HTTPException:
         raise
     except Exception as e:
+        # str(e) alone reaches the client but tells you nothing about where it came
+        # from; an "ascii codec" error from deep inside the OpenAI client is
+        # indistinguishable from a dozen other causes without the stack. Azure only
+        # shows what the process writes, so write it.
+        import traceback as _tb
+        _tb.print_exc()
         raise HTTPException(status_code=500, detail=f"Resume evaluation failed: {str(e)}")
 
 
@@ -418,6 +486,7 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
     and replaces it with the pool experience content.  Returns a new
     doc_id pointing to the modified file so the frontend can preview it.
     """
+    import copy
     import re as _re
     from docx import Document as DocxDocument
     import io
@@ -429,6 +498,15 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
     _W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
     _XML_SPACE = "{http://www.w3.org/XML/1998/namespace}space"
 
+    # A date range is the most reliable mark of a job heading on resumes whose
+    # sub-headings are not bold: "2021-2024", "(2020)", "Jan 2020 - Present".
+    _DATE_RANGE_RE = _re.compile(
+        r"(19|20)\d{2}\s*(?:[-–—]|to)\s*((19|20)\d{2}|present|current)"
+        r"|\((19|20)\d{2}\)"
+        r"|\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(19|20)\d{2}",
+        _re.I,
+    )
+
     def norm(t: str) -> str:
         return _re.sub(r"\s+", " ", t).strip()
 
@@ -437,8 +515,8 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
             t.text or "" for t in para._element.iter(f"{{{_W_NS}}}t")
         )
 
-    def write_para(para, new_text: str) -> None:
-        all_t = list(para._element.iter(f"{{{_W_NS}}}t"))
+    def write_elem(p_elem, new_text: str) -> None:
+        all_t = list(p_elem.iter(f"{{{_W_NS}}}t"))
         if not all_t:
             return
         all_t[0].text = new_text
@@ -446,10 +524,41 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
         for t in all_t[1:]:
             t.text = ""
 
+    def write_para(para, new_text: str) -> None:
+        write_elem(para._element, new_text)
+
+    def is_list_para(para) -> bool:
+        return "list" in (para.style.name or "").lower()
+
+    def starts_new_block(para, prev_was_list: bool) -> bool:
+        """Report whether this paragraph begins a new experience or section.
+
+        Bold text or a Heading style is the clearest signal, but many resumes
+        use plain job sub-headings.  Two fallbacks cover those: a date range,
+        and the transition from bullets back to a body paragraph.  Both are
+        restricted to non-bullet paragraphs — a bullet that merely mentions a
+        year, or bolds one word, must not be mistaken for a heading.
+        """
+        if "heading" in (para.style.name or "").lower():
+            return True
+        if is_list_para(para):
+            return False
+        if any(r.bold for r in para.runs if r.text.strip()):
+            return True
+        if _DATE_RANGE_RE.search(para_full_text(para)):
+            return True
+        return prev_was_list
+
     doc = DocxDocument(io.BytesIO(data))
-    paras = doc.paragraphs
+
+    swaps_applied = 0
+    swaps_failed: list[str] = []
 
     for swap in request.swaps:
+        # Re-read paragraphs each pass: an earlier swap may have inserted or
+        # removed some, which would leave cached indices pointing at the wrong
+        # lines.
+        paras = doc.paragraphs
         old_title_norm = norm(swap.resume_experience_title).lower()
 
         # Find the paragraph that contains the old experience title
@@ -460,27 +569,22 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
                 break
 
         if start_idx is None:
+            swaps_failed.append(swap.resume_experience_title)
             continue
 
-        # Determine the extent of this experience block:
-        # from the title paragraph to the paragraph before the next
-        # section/experience heading (heuristic: next paragraph whose
-        # font is bold or whose style name contains "Heading", or
-        # a blank line followed by another bold/heading paragraph).
+        # Determine the extent of this experience block: from the title
+        # paragraph up to the next experience or section heading.  Trailing
+        # blank lines are left out so the separator between jobs survives.
         end_idx = start_idx + 1
+        prev_was_list = False
         for j in range(start_idx + 1, len(paras)):
-            text = para_full_text(paras[j]).strip()
-            if not text:
-                end_idx = j
+            if not para_full_text(paras[j]).strip():
                 continue
-            # Check if this paragraph looks like a new heading
-            is_bold = any(
-                r.bold for r in paras[j].runs if r.text.strip()
-            ) if paras[j].runs else False
-            style_name = (paras[j].style.name or "").lower()
-            is_heading = "heading" in style_name
-            if (is_bold or is_heading) and j > start_idx + 1:
+            # The line right after a title is usually the company/date line —
+            # never treat it as the start of the next block.
+            if j > start_idx + 1 and starts_new_block(paras[j], prev_was_list):
                 break
+            prev_was_list = is_list_para(paras[j])
             end_idx = j + 1
 
         # Build replacement lines
@@ -494,14 +598,26 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
                 if b:
                     new_lines.append(b)
 
-        # Write replacement: reuse existing paragraphs where possible,
-        # clear extras
-        for k in range(start_idx, end_idx):
-            line_idx = k - start_idx
-            if line_idx < len(new_lines):
-                write_para(paras[k], new_lines[line_idx])
-            else:
-                write_para(paras[k], "")
+        block = paras[start_idx:end_idx]
+        written = min(len(block), len(new_lines))
+        for k in range(written):
+            write_para(block[k], new_lines[k])
+
+        # Old block longer than the replacement: drop the leftovers outright
+        # rather than blanking them, so no empty lines are left behind.
+        for para in block[written:]:
+            para._element.getparent().remove(para._element)
+
+        # Replacement longer than the old block: clone the last written
+        # paragraph so the added lines inherit its bullet and indent styling.
+        anchor = block[written - 1]._element
+        for line in new_lines[written:]:
+            new_elem = copy.deepcopy(anchor)
+            anchor.addnext(new_elem)
+            anchor = new_elem
+            write_elem(new_elem, line)
+
+        swaps_applied += 1
 
     # Save to a NEW doc_id so the original is preserved
     buf = io.BytesIO()
@@ -519,6 +635,8 @@ async def apply_swaps_docx(request: ApplySwapsRequest):
         "success": True,
         "doc_id": new_doc_id,
         "modified_resume_text": modified_text,
+        "swaps_applied": swaps_applied,
+        "swaps_failed": swaps_failed,
     }
 
 
@@ -726,13 +844,34 @@ async def apply_suggestions(request: ApplySuggestionsRequest):
         for t in all_t[1:]:
             t.text = ""
 
-    def is_match(body: str, current: str) -> bool:
+    def match_span(paras: list, start: int, current: str) -> int:
+        """Count the consecutive paragraphs that make up `current`, 0 if no match.
+
+        Same reconstruction as /download-modified-docx: a bullet Word wrapped over
+        several <w:p> is matched as a run, so the cleanup deletes exactly the
+        fragments it consumed and never a neighbouring bullet.
+        """
+        body = strip_bullet(norm(para_full_text(paras[start])))
+        if not body:
+            return 0
         if current in body:
-            return True
+            return 1
+
+        if current.startswith(body):
+            acc, span = body, 1
+            while start + span < len(paras) and len(acc) < len(current):
+                nxt = strip_bullet(norm(para_full_text(paras[start + span])))
+                if not nxt:
+                    break
+                joined = f"{acc} {nxt}"
+                if not current.startswith(joined):
+                    break
+                acc, span = joined, span + 1
+                if acc == current:
+                    return span
+
         anchor = current[:40]
-        if len(anchor) >= 20 and anchor in body:
-            return True
-        return False
+        return 1 if len(anchor) >= 20 and anchor in body else 0
 
     def apply_replacement(paras: list, current: str, suggested: str) -> bool:
         norm_current = strip_bullet(norm(current))
@@ -740,34 +879,40 @@ async def apply_suggestions(request: ApplySuggestionsRequest):
         if not norm_current:
             return False
         for i, para in enumerate(paras):
-            body = strip_bullet(norm(para_full_text(para)))
-            if not body:
-                continue
-            if not is_match(body, norm_current):
+            span = match_span(paras, i, norm_current)
+            if not span:
                 continue
             write_para(para, norm_suggested)
-            j = i + 1
-            while j < len(paras):
-                cont = strip_bullet(norm(para_full_text(paras[j])))
-                if len(cont) >= 8 and cont in norm_current:
-                    elem = paras[j]._element
-                    elem.getparent().remove(elem)
-                    j += 1
-                else:
-                    break
+            for cont in paras[i + 1:i + span]:
+                cont._element.getparent().remove(cont._element)
             return True
         return False
 
     doc = DocxDocument(io.BytesIO(data))
 
+    applied = 0
+    failed: list[str] = []
     for rep in request.replacements:
-        if apply_replacement(list(doc.paragraphs), rep.current_text, rep.suggested_text):
-            continue
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if apply_replacement(list(cell.paragraphs), rep.current_text, rep.suggested_text):
+        hit = apply_replacement(list(doc.paragraphs), rep.current_text, rep.suggested_text)
+        if not hit:
+            # Stop at the first cell that matches — without the flag the loops run
+            # on and could apply the same rewrite to a second cell.
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        hit = apply_replacement(
+                            list(cell.paragraphs), rep.current_text, rep.suggested_text
+                        )
+                        if hit:
+                            break
+                    if hit:
                         break
+                if hit:
+                    break
+        if hit:
+            applied += 1
+        else:
+            failed.append(rep.current_text)
 
     buf = io.BytesIO()
     doc.save(buf)
@@ -776,7 +921,12 @@ async def apply_suggestions(request: ApplySuggestionsRequest):
     new_doc_id = f"edited_{uuid.uuid4().hex[:8]}"
     _store_doc(new_doc_id, new_bytes)
 
-    return {"success": True, "doc_id": new_doc_id}
+    return {
+        "success": True,
+        "doc_id": new_doc_id,
+        "replacements_applied": applied,
+        "replacements_failed": failed,
+    }
 
 
 @app.post("/download-modified-docx")
@@ -827,14 +977,38 @@ async def download_modified_docx(request: ModifyDocxRequest):
         for t in all_t[1:]:
             t.text = ""
 
-    def is_match(body: str, current: str) -> bool:
-        """Check if a paragraph body matches current_text (exact or anchor)."""
+    def match_span(paras: list, start: int, current: str) -> int:
+        """Count the consecutive paragraphs that make up `current`, 0 if no match.
+
+        Word splits one long bullet across several <w:p> elements, so a bullet is
+        not always one paragraph. Reconstructing it explicitly — accumulating
+        paragraphs only while they still spell out `current` — is what makes the
+        continuation cleanup safe: it deletes exactly the fragments it consumed,
+        never a neighbouring bullet that merely happens to be a substring.
+        """
+        body = strip_bullet(norm(para_full_text(paras[start])))
+        if not body:
+            return 0
         if current in body:
-            return True
+            return 1
+
+        if current.startswith(body):
+            acc, span = body, 1
+            while start + span < len(paras) and len(acc) < len(current):
+                nxt = strip_bullet(norm(para_full_text(paras[start + span])))
+                if not nxt:
+                    break
+                joined = f"{acc} {nxt}"
+                if not current.startswith(joined):
+                    break
+                acc, span = joined, span + 1
+                if acc == current:
+                    return span
+
+        # Lenient fallback for a lightly-reworded current_text: match on the
+        # opening characters alone, and touch only that one paragraph.
         anchor = current[:40]
-        if len(anchor) >= 20 and anchor in body:
-            return True
-        return False
+        return 1 if len(anchor) >= 20 and anchor in body else 0
 
     def apply_replacement(paras: list, current: str, suggested: str) -> bool:
         """Find the paragraph(s) matching current_text, replace with
@@ -853,28 +1027,15 @@ async def download_modified_docx(request: ModifyDocxRequest):
             return False
 
         for i, para in enumerate(paras):
-            body = strip_bullet(norm(para_full_text(para)))
-            if not body:
+            span = match_span(paras, i, norm_current)
+            if not span:
                 continue
 
-            if not is_match(body, norm_current):
-                continue
-
-            # Found the starting paragraph — replace it
+            # Replace the first paragraph, then drop the continuation fragments
+            # this bullet was actually spread over — no empty <w:p> left behind.
             write_para(para, norm_suggested)
-
-            # Remove continuation paragraphs that are leftover line-wrap fragments.
-            # Walk forward and delete (not blank) every paragraph whose text is
-            # a substring of the original bullet — leaving no empty <w:p> behind.
-            j = i + 1
-            while j < len(paras):
-                cont = strip_bullet(norm(para_full_text(paras[j])))
-                if len(cont) >= 8 and cont in norm_current:
-                    elem = paras[j]._element
-                    elem.getparent().remove(elem)
-                    j += 1
-                else:
-                    break
+            for cont in paras[i + 1:i + span]:
+                cont._element.getparent().remove(cont._element)
 
             return True
 
@@ -882,24 +1043,47 @@ async def download_modified_docx(request: ModifyDocxRequest):
 
     doc = DocxDocument(io.BytesIO(data))
 
+    applied = 0
+    failed: list[str] = []
+
     for rep in request.replacements:
-        if apply_replacement(list(doc.paragraphs), rep.current_text, rep.suggested_text):
-            continue
-        # Also search inside tables
-        for table in doc.tables:
-            for row in table.rows:
-                for cell in row.cells:
-                    if apply_replacement(list(cell.paragraphs), rep.current_text, rep.suggested_text):
+        hit = apply_replacement(list(doc.paragraphs), rep.current_text, rep.suggested_text)
+        if not hit:
+            # Also search inside tables. Stop at the first cell that matches —
+            # without the flag the loops would run on and could apply the same
+            # rewrite to a second cell.
+            for table in doc.tables:
+                for row in table.rows:
+                    for cell in row.cells:
+                        hit = apply_replacement(
+                            list(cell.paragraphs), rep.current_text, rep.suggested_text
+                        )
+                        if hit:
+                            break
+                    if hit:
                         break
+                if hit:
+                    break
+        if hit:
+            applied += 1
+        else:
+            failed.append(rep.current_text)
 
     buf = io.BytesIO()
     doc.save(buf)
     buf.seek(0)
 
+    # Report what landed. A replacement whose current_text no longer matches the
+    # document is otherwise invisible: the response is still a valid .docx, just
+    # missing the edit the user approved.
     return Response(
         content=buf.read(),
         media_type="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        headers={"Content-Disposition": "attachment; filename=improved-resume.docx"},
+        headers={
+            "Content-Disposition": "attachment; filename=improved-resume.docx",
+            "X-Replacements-Applied": str(applied),
+            "X-Replacements-Failed": str(len(failed)),
+        },
     )
 
 

@@ -315,6 +315,17 @@ export const ResumePreview: React.FC<ResumePreviewProps> = ({ docId, resumeText,
       a.download = 'improved-resume.docx';
       a.click();
       URL.revokeObjectURL(url);
+
+      // The file downloads fine even when a rewrite could not be located in the
+      // document, so say so explicitly rather than letting it pass unnoticed.
+      const failed = Number(res.headers.get('X-Replacements-Failed') ?? 0);
+      if (failed > 0) {
+        alert(
+          `${failed} of ${replacements.length} approved change(s) could not be applied — ` +
+            `the original wording was not found in the document. ` +
+            `The downloaded file contains the other ${replacements.length - failed}.`,
+        );
+      }
     } catch (err) {
       console.error('Download error:', err);
       alert('Failed to generate the modified document. Please try again.');
