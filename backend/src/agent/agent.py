@@ -1,4 +1,5 @@
 import difflib
+import logging
 import os
 import re
 from functools import lru_cache
@@ -10,6 +11,8 @@ from langchain_core.messages import SystemMessage, HumanMessage
 from langgraph.graph import StateGraph, START, END
 
 _BULLET_GUIDELINES = (Path(__file__).parent / "guidelines.md").read_text(encoding="utf-8")
+
+logger = logging.getLogger(__name__)
 
 
 
@@ -61,8 +64,8 @@ class EvaluationResponse(BaseModel):
     matching_skills: List[str]
     clarifying_questions: List[ClarifyingQuestion] = Field(
         default_factory=list,
-        max_length=5,
-        description="3-5 questions to ask the user before generating rewrites",
+        max_length=8,
+        description="6-8 questions to ask the user before generating rewrites",
     )
 
 
@@ -200,6 +203,26 @@ class RatingResponse(BaseModel):
         return self
 
 
+class SweepResponse(BaseModel):
+    """Second-pass output: the bullets the main rating call left untouched.
+
+    Deliberately not a `RatingResponse` — the sweep must not restate
+    `detailed_ratings`, and asking for them again only invites the model to
+    contradict the scores the user has already been shown.
+    """
+
+    keyword_suggestions: List[PriorityRecommendation] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Swept bullets where a missing skill genuinely fits. Non-empty keywords_added.",
+    )
+    star_suggestions: List[PriorityRecommendation] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Swept bullets rewritten for STAR only. keywords_added must be [].",
+    )
+
+
 # ── Experience Optimizer schema ──────────────────────────────────────────
 
 class ExperienceComparison(BaseModel):
@@ -235,7 +258,7 @@ EVALUATION_INSTRUCTION = (
     "   mentioned in the JD but absent from the resume. Use the EXACT wording from the JD.\n"
     "   This list drives ATS keyword insertion downstream — do NOT omit minor skills.\n"
     "7. matching_skills — skills present in both resume and JD.\n"
-    "8. clarifying_questions — 3-5 targeted questions to ask the user before rewriting bullets.\n\n"
+    "8. clarifying_questions — 6-8 targeted questions to ask the user before rewriting bullets.\n\n"
 
     "=== GUIDELINES ===\n"
     "- Do NOT recommend adding a Professional Summary.\n"
@@ -243,14 +266,56 @@ EVALUATION_INSTRUCTION = (
     "  methodologies, and soft skills mentioned in the JD.\n\n"
 
     "=== CLARIFYING QUESTIONS ===\n"
-    "Generate 3-5 questions. EVERY question must be anchored to ONE specific bullet already in the\n"
+    "Ask as many questions as you have GOOD skill-to-bullet pairings for. Target 6, hard ceiling 8,\n"
+    "and do not go below 5 unless the resume has fewer than 8 bullets. The ceiling is not a target:\n"
+    "5 questions a candidate can answer meaningfully beat 8 where half are guesses.\n"
+    "But a very short list is almost always a mistake, not rigour. Infrastructure and general tooling\n"
+    "skills — Docker, CI/CD, cloud platforms, SQL/PostgreSQL, testing, observability, IaC, API\n"
+    "frameworks — have a plausible anchor on nearly ANY engineering bullet, because that is the\n"
+    "ordinary substrate of the work. Exhaust those pairings before you conclude there is nothing\n"
+    "left to ask. Returning one or two questions means you applied the gate below too harshly.\n"
+    "Prioritise skills from the JD's REQUIRED section over its nice-to-haves, and only fall back\n"
+    "to nice-to-haves once the required ones are covered.\n\n"
+    "PLAUSIBILITY GATE — apply to every question before you emit it:\n"
+    "  Would an ordinary engineer doing the work described in THIS bullet plausibly have touched\n"
+    "  this skill? Not 'is it conceivable', but 'would a reviewer nod at the pairing'.\n"
+    "  If the honest answer is no, the pairing is dead. Do NOT soften it into a vaguer question\n"
+    "  ('did you consider...', 'did you discuss...', 'any techniques related to...', 'any practices\n"
+    "  related to...'); that hedging wording is the tell that the pairing failed, and it is banned\n"
+    "  outright — if you cannot ask the question straight, drop it. Anchor the skill to a different\n"
+    "  bullet, or leave the skill out.\n"
+    "  The skills that fail this gate are the DOMAIN-SPECIFIC ones the resume shows no trace of —\n"
+    "  a candidate with no ML work anywhere did not quietly use LangGraph, embeddings, vector\n"
+    "  search, LoRA or an eval harness while doing something else. Asking anyway wastes the slot:\n"
+    "  the answer is a foregone 'no'. Generic engineering tooling is the opposite case — ask.\n"
+    "  This gate matters more than coverage. A user who answers 'yes' to an implausible pairing\n"
+    "  has their answer treated as ground truth and written straight into the resume — a bad\n"
+    "  pairing turns into a fabricated bullet the candidate has to defend in an interview.\n"
+    "  FAILS the gate (do not ask these):\n"
+    "    'embedding model selection'      <- 'Wrote unit tests for the payments module'\n"
+    "    'CI/CD'                          <- 'Participated in sprint planning and daily standups'\n"
+    "    'vector database indexing'       <- 'Built a web app that recommends recipes'\n"
+    "    'Docker'                         <- 'Added a feature that lets agents search past orders'\n"
+    "    'multi-agent LLM pipelines using LangGraph' <- 'Built backend services in Python'\n"
+    "    'vector search'                  <- 'Data processing scripts that loaded vendor CSV files'\n"
+    "  PASSES the gate:\n"
+    "    'FastAPI'                        <- 'Built and maintained backend services in Python'\n"
+    "    'PostgreSQL'                     <- 'Maintaining the internal dashboard for operations'\n"
+    "    'infrastructure as code (Terraform)' <- 'Helped migrate some services to the cloud'\n"
+    "    'CI/CD'                          <- 'Wrote unit tests for the payments module'\n"
+    "    'Docker'                         <- 'Helped migrate some services to the cloud'\n"
+    "    'observability tooling (...)'    <- 'Maintaining the internal dashboard for operations'\n\n"
+    "EVERY question must be anchored to ONE specific bullet already in the\n"
     "resume, and must ask whether the candidate used a specific MISSING SKILL while doing THAT work.\n"
     "If the user confirms, that exact bullet gets rewritten to name the skill — so the anchor decides\n"
     "which line changes. A question with no bullet anchor is useless downstream.\n\n"
 
     "Rules for each question:\n"
     "- id: short snake_case identifier (e.g. 'docker_billing_svc'). Unique across the list.\n"
-    "- skill_targeted: the exact missing skill string this question probes (copy it verbatim from missing_skills).\n"
+    "- skill_targeted: the exact missing skill string this question probes. It MUST be one of the\n"
+    "  strings in your own missing_skills list, copied character-for-character. Do not coin a new\n"
+    "  phrasing for it ( 'shipping LLM-backed features', 'human-in-the-loop review steps' ) — a\n"
+    "  skill that is not in that list is not a JD keyword and the question is discarded.\n"
     "- target_bullet: the ONE resume bullet the question is about, copied CHARACTER-FOR-CHARACTER from the\n"
     "  resume, including any leading bullet symbol. It MUST appear in the resume exactly as you write it.\n"
     "  Never paraphrase, re-punctuate, or trim it.\n"
@@ -258,10 +323,19 @@ EVALUATION_INSTRUCTION = (
     "- question: ONE sentence that names the concrete work from target_bullet and asks whether the\n"
     "  skill was used in it. Pattern: 'When you <the work in that bullet>, did you use <skill> to <plausible purpose>?'\n"
     "- question_type: 'multiple_choice' when the answer falls in a small set, otherwise 'free_text'.\n"
-    "- choices: for multiple_choice, 3-4 concrete mutually exclusive options. Always include a clear\n"
-    "  negative option (e.g. 'No, not on this work'). For free_text, choices MUST be [].\n"
+    "- choices: for multiple_choice, exactly 3-4 concrete mutually exclusive options — never 2.\n"
+    "  Always include a clear negative option (e.g. 'No, not on this work'), and make the middle\n"
+    "  option a real partial case ('Yes, but a teammate set it up'), not filler.\n"
+    "  For free_text, choices MUST be [].\n"
     "- Spread questions across DIFFERENT bullets — never anchor two questions to the same bullet.\n"
-    "- Prefer bullets that are vague or under-specified; those gain the most from a rewrite.\n\n"
+    "  Two questions on one line waste a slot: the rewriter groups confirmed skills by bullet and\n"
+    "  produces a single rewrite of it either way.\n"
+    "- Prefer bullets that are vague or under-specified; those gain the most from a rewrite — but\n"
+    "  only where the plausibility gate still passes. A vague bullet is not a licence to attach\n"
+    "  any skill to it.\n"
+    "- Choices must be neutral and factual. No judgement of the candidate ( 'I did not apply any\n"
+    "  innovative techniques' ) and no hedging that makes the answer unusable ( 'Yes, but vaguely\n"
+    "  related' ). Each option should be something a person can pick without wincing.\n\n"
 
     "Good examples (anchored to real work):\n"
     "- target_bullet: '• Worked with databases and APIs for internal reporting tools'\n"
@@ -333,16 +407,40 @@ RATING_INSTRUCTION = (
 
     "=== SECTION 3: REMAINING BULLETS ===\n"
     "After handling the CONFIRMED block, walk every other bullet in the resume once, in order, and\n"
-    "apply exactly ONE rule per bullet — never both, never the same bullet in both output lists.\n\n"
+    "apply exactly ONE rule per bullet — never both, never the same bullet in both output lists.\n"
+    "This pass is NOT optional and it is not conditional on the CONFIRMED block. It runs over the\n"
+    "whole resume every time, whether the user answered zero questions or ten.\n\n"
+
+    "COVERAGE REQUIREMENT (check this before you output):\n"
+    "  Every bullet that is not already strong must appear in keyword_suggestions or in\n"
+    "  star_suggestions. A bullet is 'already strong' only if it has a strong verb, concrete\n"
+    "  technical detail AND a stated result — all three. Vague verbs ('Worked with', 'Helped',\n"
+    "  'Responsible for', 'Participated in', 'Collaborated on'), a missing result, or no technical\n"
+    "  specifics all mean the bullet is weak and MUST be emitted under Rule A or Rule B.\n"
+    "  Silence is not a safe default here: an unemitted weak bullet is a line the user is left to\n"
+    "  fix alone, and they cannot tell it from a line you judged fine.\n\n"
 
     "RULE A -> keyword_suggestions:\n"
-    "  Condition: a still-unplaced MISSING SKILL is genuinely supported by what this bullet already\n"
-    "  describes. The bullet carries the burden of proof, not the JD.\n"
-    "  Two things are NOT evidence, and both are fabrications an interviewer will catch:\n"
+    "  Condition: a still-unplaced MISSING SKILL is supported by what this bullet already describes.\n"
+    "  Support comes in two tiers and BOTH qualify:\n"
+    "    TIER 1 — the bullet names the work explicitly. Emit it.\n"
+    "    TIER 2 — the work described plausibly and ordinarily involves the skill, at the same level\n"
+    "      of generality the user wrote at. This tier is legitimate and you are expected to use it;\n"
+    "      it is how a real resume writer works. Examples of good Tier 2 placements:\n"
+    "        'Helped migrate some services to the cloud'      -> 'cloud (AWS, GCP, or Azure)', 'Docker'\n"
+    "        'Wrote unit tests for the payments module'       -> 'regression suites in CI'\n"
+    "        'Built and maintained backend services in Python'-> 'FastAPI' only if no other framework\n"
+    "          is named in the resume; if the resume says Flask, do NOT swap in FastAPI.\n"
+    "  What is still NOT support — these are fabrications an interviewer will catch:\n"
     "    - a more specific term than the user gave. 'AWS' does not license 'AWS (EKS, RDS, SQS)';\n"
     "      'observability tooling' does not license 'Prometheus, Grafana'. Keep the user's level.\n"
-    "    - a skill being unplaced. An unclaimed skill does not get parked on the nearest bullet.\n"
-    "  Leaving a skill out costs one ATS hit; inventing one costs the interview. When in doubt, omit.\n"
+    "    - a whole activity the bullet never describes. A bullet about CSV loading does not license\n"
+    "      'LoRA', 'multi-agent LLM pipelines', or 'SOC 2 evidence collection'. No amount of\n"
+    "      rewriting makes that line true.\n"
+    "    - contradicting the resume's own SKILLS section.\n"
+    "  The test is: could the candidate defend this sentence in an interview using only work they\n"
+    "  already claim to have done? If yes, Tier 2 applies and you should emit it. If the answer\n"
+    "  needs an experience that is nowhere on the resume, drop the skill and use Rule B instead.\n"
     "  Action: rewrite in full STAR format with every supported skill embedded verbatim.\n"
     "  keywords_added must be non-empty.\n\n"
 
@@ -350,18 +448,22 @@ RATING_INSTRUCTION = (
     "  Condition: the bullet is weak (vague, weak verb, no result, no STAR structure) AND either no\n"
     "  missing skill fits it, or Rule A has already spent its budget (below).\n"
     "  Action: rewrite in full STAR format only. keywords_added MUST be [].\n"
+    "  Rule B is the DEFAULT for every weak bullet Rule A did not claim — it is not a rare case.\n"
     "  Do NOT apply if the bullet is already clear and well-structured.\n\n"
 
     "BUDGET — both sections have to come back usable:\n"
     "  This budget governs the bullets in THIS section only. Every CONFIRMED bullet is exempt: it\n"
     "  stays in keyword_suggestions with its confirmed skills, whatever the budget says. Moving a\n"
     "  confirmed bullet into star_suggestions throws the user's answer away — never do it.\n"
-    "  Of the REMAINING bullets, Rule A may claim at most two thirds. Once it has, every remaining\n"
-    "  weak bullet goes to Rule B even if a missing skill could have fitted it.\n"
+    "  Of the REMAINING weak bullets, Rule A may claim at most two thirds. Once it has, every\n"
+    "  remaining weak bullet goes to Rule B even if a missing skill could have fitted it.\n"
+    "  That cap is a ceiling on Rule A, NOT a licence to emit fewer bullets overall — whatever\n"
+    "  Rule A does not claim, Rule B must.\n"
     "  Do NOT return an empty star_suggestions while a weak bullet is still unrewritten — a resume\n"
     "  with a keyword on every line and no plain STAR polish is a worse result than a balanced one.\n\n"
 
-    "SKIP: no missing skill fits AND the bullet is already strong -> do not emit it.\n\n"
+    "SKIP: no missing skill fits AND the bullet is already strong (all three of: strong verb,\n"
+    "technical detail, stated result) -> do not emit it. This is the ONLY reason to skip a bullet.\n\n"
 
     "NO DUPLICATES: each bullet's current_text appears in at most one entry across both lists.\n"
     "KEYWORD COVERAGE: after the pass, place any still-unplaced missing skill on the best Rule-A\n"
@@ -456,6 +558,66 @@ class OptimizerState(TypedDict):
 
 # ── Node functions ───────────────────────────────────────────────────────
 
+_BULLET_LINE = re.compile(r"^\s*[\u2022\u00b7\u25aa\u25e6\-\*\u2013\u2014]\s+(.*\S)\s*$")
+
+# Below this length a "bullet" is a heading fragment or a skills-list item, not a
+# line worth rewriting. Sweeping those produces suggestions the user just skips.
+_MIN_BULLET_CHARS = 30
+
+
+def _resume_bullets(resume: str) -> List[str]:
+    """Every bullet line in the resume, verbatim (bullet glyph included)."""
+    out: List[str] = []
+    for line in resume.splitlines():
+        m = _BULLET_LINE.match(line)
+        if m and len(m.group(1)) >= _MIN_BULLET_CHARS:
+            out.append(line.strip())
+    return out
+
+
+def _norm_bullet(text: str) -> str:
+    """Key for comparing a suggestion's current_text against a resume line.
+
+    The model routinely drops the leading bullet glyph from current_text even
+    though the prompt demands a character-for-character copy, so a plain string
+    compare under-reports coverage and the sweep would re-suggest bullets that
+    were already handled.
+    """
+    t = re.sub(r"^[\u2022\u00b7\u25aa\u25e6\-\*\u2013\u2014\s]+", "", text or "")
+    return re.sub(r"\s+", " ", t).strip().lower()
+
+
+def _restore_bullet_prefix(text: str, resume: str) -> str:
+    """Give current_text back the exact resume line it was copied from.
+
+    `guidelines.md` requires current_text verbatim; the docx matcher tolerates a
+    missing glyph, but only by spending its fuzz budget. Restoring the real line
+    here keeps that tolerance in reserve for genuine near-misses.
+    """
+    if not text or text in resume:
+        return text
+    key = _norm_bullet(text)
+    for line in resume.splitlines():
+        if _norm_bullet(line) == key:
+            return line.strip()
+    return text
+
+
+def _is_resume_line(text: str, resume: str) -> bool:
+    """Report whether current_text corresponds to a line that exists in the resume.
+
+    Checked against every resume line, not just `_resume_bullets`, because a
+    confirmed `target_bullet` may sit on a line that is not glyph-prefixed or is
+    shorter than the bullet-detection floor.
+    """
+    if not text:
+        return False
+    if text in resume:
+        return True
+    key = _norm_bullet(text)
+    return any(_norm_bullet(line) == key for line in resume.splitlines() if line.strip())
+
+
 def _snap_to_resume(bullet: str, resume: str) -> str:
     """Force target_bullet to be verbatim resume text, or drop the anchor.
 
@@ -480,6 +642,32 @@ async def evaluate_node(state: ResumeState) -> dict:
     ])
     for q in result.clarifying_questions:
         q.target_bullet = _snap_to_resume(q.target_bullet, state["resume_text"])
+
+    # Drop questions whose skill_targeted is not one of our own missing_skills.
+    # The prompt asks for a character-for-character copy and the model mostly
+    # complies, but it does coin its own phrasings ("shipping LLM-backed
+    # features"). Those are not JD keywords, so a "yes" buys the user no ATS hit
+    # while still spending one of at most eight question slots — and `remaining`
+    # in rate_node filters missing_skills by exact string, so the coined skill
+    # never leaves the pool either and gets placed a second time by Rule A.
+    known = set(result.missing_skills)
+    kept = [q for q in result.clarifying_questions if q.skill_targeted in known]
+
+    # One question per bullet. The prompt says so and the model ignores it in
+    # roughly half of runs. A second question on the same line is pure waste:
+    # _confirmed_block groups answers by target_bullet, so both skills end up in
+    # the same single rewrite that one question would have produced anyway.
+    # Unanchored questions (_snap_to_resume blanked the anchor) are exempt —
+    # they still reach the rewriter as ADDITIONAL USER CONTEXT.
+    seen: set = set()
+    deduped = []
+    for q in kept:
+        if q.target_bullet and q.target_bullet in seen:
+            continue
+        if q.target_bullet:
+            seen.add(q.target_bullet)
+        deduped.append(q)
+    result.clarifying_questions = deduped
     return {
         "evaluation": result,
         "missing_skills": result.missing_skills,
@@ -666,6 +854,107 @@ def _landing_retry_prompt(misses: list) -> str:
     return "\n".join(lines)
 
 
+SWEEP_INSTRUCTION = (
+    "You are finishing a resume rewrite another pass started. That pass handled some bullets and\n"
+    "left the ones below untouched. Your ONLY job is those bullets. Do not revisit, re-emit or\n"
+    "comment on any other line of the resume — a duplicate is discarded downstream.\n\n"
+
+    + _BULLET_GUIDELINES +
+
+    "\n\nFor EVERY bullet in the UNTOUCHED list you must emit exactly one entry, in exactly one of\n"
+    "the two output lists. The only bullet you may leave out is one that already has all three of:\n"
+    "a strong action verb, concrete technical detail, and a stated result. Almost none will.\n\n"
+
+    "-> keyword_suggestions, when an UNPLACED SKILL is supported by what the bullet describes:\n"
+    "   Support includes work the bullet plausibly and ordinarily involved, at the level of\n"
+    "   generality the user wrote at — you do not need the skill named explicitly. It does NOT\n"
+    "   include a more specific term than the user gave ('AWS' never licenses 'AWS (EKS, RDS)'),\n"
+    "   an activity the bullet never describes, or anything contradicting the SKILLS section.\n"
+    "   Test: could the candidate defend this sentence in an interview from work already on the\n"
+    "   resume? Embed each skill VERBATIM — exact case, punctuation and any parenthetical list —\n"
+    "   and list it in keywords_added. A reworded keyword is dropped downstream and scores zero.\n"
+    "   Fix the grammar in the carrier clause around the phrase, never in the phrase itself.\n\n"
+
+    "-> star_suggestions, otherwise: rewrite for STAR only. keywords_added MUST be [].\n"
+    "   This is the normal outcome, not a fallback — most leftover bullets have no honest keyword\n"
+    "   to gain, and a clean STAR rewrite is still worth showing the user.\n\n"
+
+    "Rewrite in full STAR format: [strong past-tense verb] + [technical approach] + [result].\n"
+    "Do NOT invent metrics, percentages, project names, or employers. If there is no real outcome\n"
+    "to report, end after the technical approach — a shorter honest line is the better bullet.\n"
+    "Never write a DENIED skill into any bullet, in any form.\n"
+    "current_text MUST be the bullet copied character-for-character from the list below,\n"
+    "including its leading bullet symbol. The document editor matches on it exactly.\n\n"
+
+    "OUTPUT FORMAT: Return ONLY valid JSON with keys keyword_suggestions and star_suggestions."
+)
+
+
+async def _sweep_uncovered(
+    result: "RatingResponse",
+    resume: str,
+    remaining: List[str],
+    denied: List[str],
+    job_description: str,
+) -> "RatingResponse":
+    """Second scoped LLM call over the bullets the main rating pass skipped.
+
+    Rule A and Rule B compete for the same bullets and both defer: Rule A omits
+    when a skill is not clearly supported, Rule B fires only once Rule A has spent
+    its budget, and neither treats an unemitted bullet as a failure. Measured on a
+    12-bullet resume with no confirmed answers, the main call covered 5-7 bullets
+    and returned an empty star_suggestions in a third of runs — and tightening the
+    prompt (an explicit coverage requirement, a two-tier support test) moved that
+    number not at all. Scoping a separate call to just the leftovers is what
+    CLAUDE.md records as the durable fix, and it is cheap: it only runs when
+    something was actually left behind.
+    """
+    covered = {
+        _norm_bullet(rec.paraphrasing_suggestion.current_text)
+        for rec in list(result.keyword_suggestions) + list(result.star_suggestions)
+    }
+    uncovered = [b for b in _resume_bullets(resume) if _norm_bullet(b) not in covered]
+    if not uncovered:
+        return result
+
+    sections = [
+        f"JOB DESCRIPTION:\n{job_description}",
+        f"FULL RESUME (context only — do not rewrite anything outside the UNTOUCHED list):\n{resume}",
+        "UNTOUCHED BULLETS — emit exactly one entry for each:\n" + _lines_block(uncovered),
+        "UNPLACED SKILLS (use these for keyword_suggestions; ignore any that do not fit):\n"
+        + _lines_block(remaining),
+    ]
+    if denied:
+        sections.append(
+            "DENIED — the user was asked and said no. Never write these into any bullet:\n"
+            + _lines_block(denied)
+        )
+
+    swept = await _llm().with_structured_output(SweepResponse).ainvoke([
+        SystemMessage(content=SWEEP_INSTRUCTION),
+        HumanMessage(content="\n\n".join(sections)),
+    ])
+
+    # Only accept entries for bullets that really were uncovered. The model is
+    # given the full resume for context and will otherwise re-suggest lines the
+    # first pass already handled, which would surface to the user as two
+    # competing rewrites of one bullet — and only one of them can ever be applied.
+    allowed = {_norm_bullet(b) for b in uncovered}
+    seen: set = set()
+    for rec in list(swept.keyword_suggestions) + list(swept.star_suggestions):
+        ps = rec.paraphrasing_suggestion
+        key = _norm_bullet(ps.current_text)
+        if key not in allowed or key in seen:
+            continue
+        seen.add(key)
+        ps.current_text = _restore_bullet_prefix(ps.current_text, resume)
+        if ps.keywords_added:
+            result.keyword_suggestions.append(rec)
+        else:
+            result.star_suggestions.append(rec)
+    return result
+
+
 async def rate_node(state: ResumeState) -> dict:
     resume = state["resume_text"]
     answers = state.get("answers") or []
@@ -695,8 +984,15 @@ async def rate_node(state: ResumeState) -> dict:
             "that line; anything you add beyond it is your invention, not their experience. Do not\n"
             "top the bullet up with other MISSING SKILLS, and do not gloss a confirmed skill with\n"
             "products they did not name — 'observability tooling' must not become 'observability\n"
-            "tooling (Prometheus, Grafana)', 'AWS' must not become 'AWS (EKS, RDS, SQS)'.\n"
-            "Unplaced skills belong on OTHER bullets, or nowhere.\n\n"
+            "tooling (Prometheus, Grafana)', 'AWS' must not become 'AWS (EKS, RDS, SQS)'.\n\n"
+            "SCOPE — this closed-list rule applies ONLY to the bullets listed below. It says\n"
+            "nothing about the rest of the resume. Every OTHER bullet still goes through Rule A\n"
+            "and Rule B in the normal way, and the coverage requirement still binds there: a\n"
+            "confirmed answer is a floor on your output, never a ceiling. Returning only the\n"
+            "bullets in this block, and leaving the rest of the resume untouched, is a FAILED\n"
+            "response — the user gets one suggestion per question they answered and nothing else.\n"
+            f"There are {len(grouped)} bullets below; the response must cover meaningfully more\n"
+            "bullets than that.\n\n"
             + _render_confirmed_block(grouped)
         )
     sections.append(f"REMAINING MISSING SKILLS (place these across the other bullets):\n{_lines_block(remaining)}")
@@ -788,6 +1084,53 @@ async def rate_node(state: ResumeState) -> dict:
             target.suggested_text = _splice_keyword(target.suggested_text, skill)
             if skill not in target.keywords_added:
                 target.keywords_added.append(skill)
+
+    result = await _sweep_uncovered(
+        result, resume, remaining, denied, state["job_description"]
+    )
+
+    # current_text drives an exact-text lookup in the docx editor, and the model
+    # habitually drops the leading bullet glyph despite the prompt. Put it back.
+    for rec in list(result.keyword_suggestions) + list(result.star_suggestions):
+        ps = rec.paraphrasing_suggestion
+        ps.current_text = _restore_bullet_prefix(ps.current_text, resume)
+
+    # Drop suggestions whose current_text is not a real resume line. The main
+    # rating call invents them — observed lifting a line straight out of the JOB
+    # DESCRIPTION ("Participated in a light on-call rotation for the inference
+    # tier") and offering to rewrite it, on a resume that never said any such
+    # thing. `_sweep_uncovered` cannot produce these (it filters against a
+    # whitelist of real uncovered bullets) and nothing else validates it:
+    # `strip_missing_keywords` only checks keywords, `normalize_sections` only
+    # files and dedupes, and `_restore_bullet_prefix` repairs a missing glyph but
+    # returns anything it cannot match untouched.
+    #
+    # Such a suggestion can never be applied — the docx matcher finds no
+    # paragraph and reports it in X-Replacements-Failed — but it reaches the UI
+    # first, labelled as the user's own current bullet. Approving it leaves them
+    # believing their resume claims experience it does not.
+    #
+    # Runs last, after the glyph restore: dropping first would delete entries
+    # whose only defect was the missing bullet symbol.
+    dropped = [
+        rec.paraphrasing_suggestion.current_text
+        for rec in list(result.keyword_suggestions) + list(result.star_suggestions)
+        if not _is_resume_line(rec.paraphrasing_suggestion.current_text, resume)
+    ]
+    if dropped:
+        result.keyword_suggestions = [
+            r for r in result.keyword_suggestions
+            if _is_resume_line(r.paraphrasing_suggestion.current_text, resume)
+        ]
+        result.star_suggestions = [
+            r for r in result.star_suggestions
+            if _is_resume_line(r.paraphrasing_suggestion.current_text, resume)
+        ]
+        logger.warning(
+            "Dropped %d suggestion(s) targeting text absent from the resume: %s",
+            len(dropped),
+            [d[:70] for d in dropped],
+        )
 
     return {"rating": result}
 

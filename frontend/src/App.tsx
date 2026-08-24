@@ -5,6 +5,7 @@ import { AnalysisDashboard } from './components/AnalysisDashboard';
 import { ExperienceManager, Experience } from './components/ExperienceManager';
 import { SwapReview } from './components/SwapReview';
 import { ClarifyingQuestions } from './components/ClarifyingQuestions';
+import { LandingPage } from './components/LandingPage';
 import {
   AnalysisResult,
   ClarifyingQuestion,
@@ -28,6 +29,7 @@ export default function App() {
   const [pendingQuestions, setPendingQuestions] = useState<ClarifyingQuestion[] | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [started, setStarted] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -184,10 +186,27 @@ export default function App() {
     }
   };
 
+  // Back to the intro page — clear everything so a fresh run starts clean
+  const backToLanding = () => {
+    resetForm();
+    setStarted(false);
+  };
+
+  if (!started) {
+    return <LandingPage onGetStarted={() => setStarted(true)} />;
+  }
+
   return (
     <div style={{ padding: '20px', maxWidth: '1200px', margin: '0 auto' }}>
-      <h1>BetterCV</h1>
-      <p>Upload your resume and job description to get AI-powered feedback</p>
+      <div className="flex items-start justify-between">
+        <div>
+          <h1>BetterCV</h1>
+          <p>Upload your resume and job description to get AI-powered feedback</p>
+        </div>
+        <Button variant="ghost" size="sm" onClick={backToLanding} className="mt-4">
+          ← Back to intro
+        </Button>
+      </div>
 
       {/* Error Display */}
       {error && (
