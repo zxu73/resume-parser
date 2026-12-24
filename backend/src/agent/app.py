@@ -1089,13 +1089,10 @@ async def download_modified_docx(request: ModifyDocxRequest):
 
 # === JOB SEARCH + AUTO-APPLY ENDPOINTS ===
 
-@app.post("/job-search")
-async def job_search(request: JobSearchRequest):
-    """Search for matching jobs via JSearch API and detect Greenhouse postings."""
-    import httpx
+async def _search_query(request: JobSearchRequest) -> str:
+    """Extract a short search query from the job description."""
     import litellm as _litellm
 
-    # 1. Extract a concise search query from the job description
     try:
         qr = await _litellm.acompletion(
             model=f"openai/{os.getenv('REASONING_MODEL', 'gpt-4o-mini')}",
@@ -1111,10 +1108,13 @@ async def job_search(request: JobSearchRequest):
     except Exception:
         query = request.job_description[:60].strip()
 
-    if request.location:
-        query = f"{query} {request.location}"
+    return query
 
-    # 2. Call JSearch API
+
+async def _search_jsearch(query: str) -> list[dict]:
+    """Fetch one page from JSearch."""
+    import httpx
+
     api_key = os.getenv("JSEARCH_API_KEY", "")
     if not api_key:
         raise HTTPException(status_code=500, detail="JSEARCH_API_KEY not configured")
@@ -1139,9 +1139,34 @@ async def job_search(request: JobSearchRequest):
     if resp.status_code != 200:
         raise HTTPException(status_code=502, detail=f"Job search service error: {resp.status_code}")
 
-    data = resp.json().get("data", [])
+    return resp.json().get("data", [])
 
-    # 3. Build JobListing list with Greenhouse detection
+
+@app.post("/job-search")
+async def job_search(request: JobSearchRequest):
+    """Search the configured provider and detect Greenhouse postings."""
+    provider = os.getenv("JOB_SEARCH_PROVIDER", "jsearch")
+    if provider == "jsearch":
+        query = await _search_query(request)
+        if request.location:
+            query = f"{query} {request.location}"
+        data = await _search_jsearch(query)
+    elif provider in {"thejobsapi", "thejobsapi-demo"}:
+        from .thejobsapi import search
+
+        demo = provider == "thejobsapi-demo"
+        key = "" if demo else os.getenv("THEJOBSAPI_KEY", "").strip()
+        if not demo and not key:
+            raise HTTPException(status_code=500, detail="THEJOBSAPI_KEY not configured")
+        # The sample takes a title directly so trying it needs no model credentials.
+        query = (
+            request.job_description.strip().splitlines()[0][:60]
+            if demo else await _search_query(request)
+        )
+        data = await search(query, request.location.strip(), key=key)
+    else:
+        raise HTTPException(status_code=500, detail="Invalid JOB_SEARCH_PROVIDER")
+
     jobs: list[JobListing] = []
     for item in data:
         apply_link = item.get("job_apply_link") or item.get("job_google_link") or ""
