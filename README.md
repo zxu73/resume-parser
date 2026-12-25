@@ -121,7 +121,9 @@ All environment variables:
 | `REASONING_MODEL` | no | `gpt-4o-mini` | Used by both ChatOpenAI and LiteLLM |
 | `RESUME_STORE_DIR` | no | temp dir | Where uploads are kept between requests. Must be shared across instances in a multi-instance deployment |
 | `RESUME_STORE_TTL_HOURS` | no | `24` | Uploads older than this are purged at startup |
-| `JSEARCH_API_KEY` | no | — | Required by `/job-search`; that endpoint 500s without it |
+| `JOB_SEARCH_PROVIDER` | no | `jsearch` | Backend for `/job-search`: `jsearch`, `thejobsapi-demo` or `thejobsapi` |
+| `JSEARCH_API_KEY` | no | — | Required for JSearch |
+| `THEJOBSAPI_KEY` | no | — | Required for full US search with `thejobsapi` |
 | `GREENHOUSE_API_KEY` | no | — | Only for `/auto-apply` against boards that require auth |
 
 ### 3. Set up the frontend
@@ -174,10 +176,28 @@ The two-step evaluate → finalize flow is the important part: `/evaluate-resume
 | `POST` | `/download-modified-pdf` | Same for PDF sources (PyMuPDF redaction) |
 | `POST` | `/apply-suggestions` | Apply one rewrite to the stored doc without downloading |
 | `POST` | `/chat` | Freeform assistant; its suggestions join the review queue |
-| `POST` | `/job-search` | Find matching listings via JSearch — needs `JSEARCH_API_KEY` |
+| `POST` | `/job-search` | Find matching listings via the configured provider |
 | `POST` | `/auto-apply` | Submit the stored resume to a Greenhouse job board |
 
 `/job-search` and `/auto-apply` are backend-only for now — there is no frontend consumer yet.
+
+### Try job search without a key
+
+Set `JOB_SEARCH_PROVIDER=thejobsapi-demo` in `backend/.env` and restart the backend.
+The [Jobs API](https://thejobsapi.com/) sample contains 500 US jobs refreshed daily at
+midnight UTC. Demo mode searches the first line of `job_description` as a title (up to
+60 characters), skips the model call and never sends a key. Try a short title first.
+
+```bash
+curl http://localhost:8000/job-search -H 'Content-Type: application/json' \
+  -d '{"job_description":"engineer"}'
+```
+
+For full US search, set `JOB_SEARCH_PROVIDER=thejobsapi` and put your
+[account key](https://thejobsapi.com/docs) in `THEJOBSAPI_KEY` on the server.
+This mode uses the usual model-generated query and counts against your account.
+Both modes accept a US city in `location` (for example, `Austin, TX`) and read
+up to ten records across at most three requests. Only annual USD pay is shown.
 
 ---
 
