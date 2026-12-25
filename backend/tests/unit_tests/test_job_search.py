@@ -59,6 +59,21 @@ def test_demo_never_sends_keys_and_keeps_greenhouse_metadata(search, monkeypatch
     assert job["job_salary_min"] is None and job["job_city"] == "Austin"
 
 
+@pytest.mark.parametrize("period, ceiling", [("YEAR", 90000), ("WEEK", None)])
+def test_only_annual_ceilings_go_in_salary_fields(search, monkeypatch, period, ceiling):
+    monkeypatch.setenv("JOB_SEARCH_PROVIDER", "thejobsapi-demo")
+    salary = {
+        "min": 0,
+        "max": 90000 if period == "YEAR" else 1200,
+        "currency": "USD",
+        "period": period,
+    }
+    response, _ = search(httpx.Response(200, json={"jobs": [dict(JOB, salary=salary)]}))
+    [job] = response.json()["jobs"]
+    assert job["job_salary_min"] is None
+    assert job["job_salary_max"] == ceiling
+
+
 def test_account_follows_empty_pages_and_bounds_results(search, monkeypatch):
     monkeypatch.setenv("JOB_SEARCH_PROVIDER", "thejobsapi")
     response, get = search(

@@ -45,7 +45,7 @@ class _Posting(BaseModel):
             "job_city": place.city if place else None,
             "job_state": place.state if place else None,
             "job_description": self.description_text,
-            "job_min_salary": salary.min if salary else None,
+            "job_min_salary": salary.min if salary and salary.min else None,
             "job_max_salary": salary.max if salary else None,
         }
 
